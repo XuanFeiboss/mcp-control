@@ -32,7 +32,7 @@ import java.io.IOException;
  */
 public final class McpRuntime {
 
-    public static final String VERSION = "1.2.0";
+    public static final String VERSION = "1.2.1";
     private static final Logger LOGGER = LoggerFactory.getLogger("MCP-Control/Runtime");
     private static volatile McpRuntime INSTANCE;
 

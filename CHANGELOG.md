@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.2.1 — 2026-12-03
+
+修截图：1.21.1 上截图此前必定失败。
+
+### Fixed
+
+- `screenshot` 在 1.21.1 里调的 `Screenshot.takeScreenshot(RenderTarget, Consumer)` **并不存在**（那是旧版/别的分支的签名），反射找不到方法，每次都返回
+  `Screenshot.takeScreenshot(RenderTarget, Consumer) is not present in this Minecraft version.`。改为直接调用 1.21.1 的真实 API
+  `NativeImage Screenshot.takeScreenshot(RenderTarget)`。
+- 渲染线程不再做缩放与 PNG 编码：抓帧后交给调用线程处理，减少卡顿。
+- 抓到的 `NativeImage` 现在会 `close()`（此前每次截图泄漏一块本地内存）；超时放弃的帧也会被关闭。
+- 缩小改用自带 box filter（`NativeImage` 像素级），不再依赖 AWT `ImageIO`——客户端在无图形环境下也不会退化成原尺寸大图。
+- 截图走独立的单线程池，避免和 `container_*` 等异步工具抢 ForkJoin 公共池。
+- 同时发起的第二张截图会直接返回「另一张截图正在生成」，而不是互相覆盖导致双双超时。
+
+### Changed
+
+- `McpRuntime.VERSION` / `mod_version` 升到 1.2.1。
+
 ## 1.2.0 — 2026-11-27
 
 补上"退出游戏"和截图落盘。

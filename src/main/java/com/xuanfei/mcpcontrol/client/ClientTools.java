@@ -23,6 +23,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * The client-side tool group: menus, world lifecycle, screenshots, virtual movement, direct block and
@@ -30,6 +32,13 @@ import java.util.concurrent.CompletableFuture;
  * a client-only family ({@code screen_*}, {@code world_*}, {@code container_*}).
  */
 public final class ClientTools {
+
+    /** Screenshots block on the render thread, so they get their own lane instead of the common pool. */
+    private static final ExecutorService SHOT_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "MCP-Control/Screenshot");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private ClientTools() {
     }
@@ -354,7 +363,8 @@ public final class ClientTools {
 
         registry.register(new BaseTool("screenshot", "Screenshot",
                 "Captures the game window and returns it as an inline PNG image. include_gui=true also shows HUD and "
-                        + "open menus; include_gui=false shows only the rendered world.",
+                        + "open menus; include_gui=false shows only the rendered world. save=true also writes the PNG "
+                        + "into the game directory (path: relative file or folder).",
                 screenshotSchema(), true, false) {
             @Override
             public CompletableFuture<ToolResult> call(JsonObject arguments, ToolContext context) {
@@ -389,7 +399,7 @@ public final class ClientTools {
                                 : throwable.getMessage();
                         return ToolResult.error("Screenshot failed: " + message);
                     }
-                });
+                }, SHOT_EXECUTOR);
             }
         });
     }

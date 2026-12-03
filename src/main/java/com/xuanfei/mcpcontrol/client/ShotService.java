@@ -1,28 +1,26 @@
 package com.xuanfei.mcpcontrol.client;
 
 import com.google.gson.JsonObject;
+import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.imageio.ImageIO;
-import java.awt.Graphics2D;
-import java.awt.RenderingHints;
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.lang.reflect.Method;
-import java.nio.file.Files;
+import java.io.IOException;
 import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Consumer;
 
 /**
  * Captures the game framebuffer and returns a PNG for the AI. Frames are grabbed from the render
- * thread (GUI frame for menus, level frame for the world), because the framebuffer is only complete there.
+ * thread (GUI frame for menus, level frame for the world), because the framebuffer is only complete
+ * there. Downscaling and PNG encoding happen on the calling thread, so the render thread only pays
+ * for the GL read-back.
+ *
+ * <p>1.21.1 exposes {@code Screenshot.takeScreenshot(RenderTarget)} which hands back a
+ * {@link NativeImage} directly; the older consumer-callback form does not exist there.</p>
  */
 public final class ShotService {
 
@@ -36,19 +34,32 @@ public final class ShotService {
         this.minecraft = minecraft;
     }
 
-    private record Pending(boolean includeGui, int maxWidth, CompletableFuture<byte[]> future) {
+    private record Pending(boolean includeGui, CompletableFuture<NativeImage> future) {
     }
 
     /** Blocks the calling (HTTP) thread until the next suitable frame is captured. */
     public byte[] capture(boolean includeGui, int maxWidth, long timeoutMs) throws Exception {
-        CompletableFuture<byte[]> future = new CompletableFuture<>();
-        this.pending = new Pending(includeGui, Math.max(160, maxWidth), future);
+        if (pending != null) {
+            throw new IllegalStateException("Another screenshot is still being captured. Retry in a moment.");
+        }
+        CompletableFuture<NativeImage> future = new CompletableFuture<>();
+        pending = new Pending(includeGui, future);
+        NativeImage image;
         try {
-            return future.get(Math.max(500L, timeoutMs), TimeUnit.MILLISECONDS);
+            image = future.get(Math.max(500L, timeoutMs), TimeUnit.MILLISECONDS);
         } catch (TimeoutException timeout) {
-            this.pending = null;
+            future.cancel(false);
+            pending = null;
             throw new IllegalStateException("No frame was captured within " + timeoutMs + "ms. "
-                    + "The game window may be minimised or still loading.");
+                    + "The game window may be minimised, paused or still loading.");
+        } catch (Exception other) {
+            pending = null;
+            throw other;
+        }
+        try {
+            return encode(image, Math.max(160, maxWidth));
+        } finally {
+            image.close();
         }
     }
 
@@ -81,102 +92,96 @@ public final class ShotService {
 
     private void captureNow(Pending current) {
         pending = null;
+        NativeImage image = null;
         try {
-            Object target = minecraft.getMainRenderTarget();
-            if (target == null) {
-                current.future().completeExceptionally(new IllegalStateException("The main render target is not ready."));
-                return;
+            image = Screenshot.takeScreenshot(minecraft.getMainRenderTarget());
+            if (image == null) {
+                throw new IllegalStateException("The game returned an empty frame.");
             }
-            Consumer<Object> callback = image -> {
-                try {
-                    byte[] png = toPng(image);
-                    byte[] scaled = scale(png, current.maxWidth());
-                    current.future().complete(scaled);
-                } catch (Throwable throwable) {
-                    lastError = String.valueOf(throwable);
-                    current.future().completeExceptionally(throwable);
-                }
-            };
-            if (!invokeScreenshot(target, callback)) {
-                current.future().completeExceptionally(new IllegalStateException(
-                        "Screenshot.takeScreenshot(RenderTarget, Consumer) is not present in this Minecraft version."));
+            if (!current.future().complete(image)) {
+                // The caller gave up (timeout) while the frame was being read back.
+                image.close();
             }
         } catch (Throwable throwable) {
             lastError = String.valueOf(throwable);
             LOGGER.warn("Screenshot failed", throwable);
+            if (image != null) {
+                try {
+                    image.close();
+                } catch (Throwable ignored) {
+                    // nothing else to do
+                }
+            }
             current.future().completeExceptionally(throwable instanceof Exception exception
                     ? exception
                     : new IllegalStateException(String.valueOf(throwable), throwable));
         }
     }
 
-    private static boolean invokeScreenshot(Object target, Consumer<Object> callback) throws Exception {
-        Class<?> screenshot = Ref.findClass("net.minecraft.client.Screenshot");
-        if (screenshot == null) {
-            return false;
+    /** Downscales with a box filter and encodes to PNG. Runs off the render thread. */
+    private static byte[] encode(NativeImage image, int maxWidth) throws IOException {
+        int width = image.getWidth();
+        int height = image.getHeight();
+        if (width <= maxWidth) {
+            return image.asByteArray();
         }
-        for (Method method : screenshot.getMethods()) {
-            if (!method.getName().equals("takeScreenshot") || method.getParameterCount() != 2) {
-                continue;
-            }
-            Class<?>[] parameters = method.getParameterTypes();
-            if (!parameters[0].isInstance(target) || !Consumer.class.isAssignableFrom(parameters[1])) {
-                continue;
-            }
-            method.setAccessible(true);
-            method.invoke(null, target, callback);
-            return true;
-        }
-        return false;
-    }
-
-    private static byte[] toPng(Object nativeImage) throws Exception {
-        if (nativeImage == null) {
-            throw new IllegalStateException("The screenshot callback received no image.");
-        }
-        Object bytes = Ref.callOpt(nativeImage, "asByteArray");
-        if (bytes instanceof byte[] array && array.length > 0) {
-            return array;
-        }
-        Object legacy = Ref.callOpt(nativeImage, "getBytes");
-        if (legacy instanceof byte[] array && array.length > 0) {
-            return array;
-        }
-        ByteArrayOutputStream stream = new ByteArrayOutputStream();
-        Ref.callOpt(nativeImage, "writeToStream", stream);
-        if (stream.size() > 0) {
-            return stream.toByteArray();
-        }
-        File temporary = File.createTempFile("mcpcontrol-shot", ".png");
+        int targetWidth = maxWidth;
+        int targetHeight = Math.max(1, (int) Math.round(height * (maxWidth / (double) width)));
+        NativeImage scaled = downscale(image, targetWidth, targetHeight);
         try {
-            Ref.callOpt(nativeImage, "writeToFile", temporary);
-            return Files.readAllBytes(temporary.toPath());
+            return scaled.asByteArray();
         } finally {
-            //noinspection ResultOfMethodCallIgnored
-            temporary.delete();
+            scaled.close();
         }
     }
 
-    private static byte[] scale(byte[] png, int maxWidth) {
+    /**
+     * Box-filter downscale. Reads and writes through the same packed accessors, so the channel order
+     * of {@code getPixelsRGBA}/{@code setPixelRGBA} cancels out.
+     */
+    private static NativeImage downscale(NativeImage source, int targetWidth, int targetHeight) {
+        int sourceWidth = source.getWidth();
+        int sourceHeight = source.getHeight();
+        int[] pixels = source.getPixelsRGBA();
+        NativeImage target = new NativeImage(targetWidth, targetHeight, false);
+        boolean ok = false;
         try {
-            BufferedImage source = ImageIO.read(new ByteArrayInputStream(png));
-            if (source == null || source.getWidth() <= maxWidth) {
-                return png;
+            for (int y = 0; y < targetHeight; y++) {
+                int fromY = (int) ((long) y * sourceHeight / targetHeight);
+                int toY = Math.max(fromY + 1, (int) ((long) (y + 1) * sourceHeight / targetHeight));
+                int rowSpan = toY - fromY;
+                for (int x = 0; x < targetWidth; x++) {
+                    int fromX = (int) ((long) x * sourceWidth / targetWidth);
+                    int toX = Math.max(fromX + 1, (int) ((long) (x + 1) * sourceWidth / targetWidth));
+                    int columnSpan = toX - fromX;
+                    long red = 0L;
+                    long green = 0L;
+                    long blue = 0L;
+                    long alpha = 0L;
+                    for (int sourceY = fromY; sourceY < toY; sourceY++) {
+                        int row = sourceY * sourceWidth;
+                        for (int sourceX = fromX; sourceX < toX; sourceX++) {
+                            int pixel = pixels[row + sourceX];
+                            red += pixel & 0xFF;
+                            green += (pixel >> 8) & 0xFF;
+                            blue += (pixel >> 16) & 0xFF;
+                            alpha += (pixel >>> 24) & 0xFF;
+                        }
+                    }
+                    int count = rowSpan * columnSpan;
+                    target.setPixelRGBA(x, y,
+                            ((int) (alpha / count) << 24)
+                                    | ((int) (blue / count) << 16)
+                                    | ((int) (green / count) << 8)
+                                    | (int) (red / count));
+                }
             }
-            int width = maxWidth;
-            int height = Math.max(1, (int) Math.round(source.getHeight() * (maxWidth / (double) source.getWidth())));
-            BufferedImage resized = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-            Graphics2D graphics = resized.createGraphics();
-            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
-                    RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            graphics.drawImage(source, 0, 0, width, height, null);
-            graphics.dispose();
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            ImageIO.write(resized, "png", output);
-            return output.toByteArray();
-        } catch (Throwable ignored) {
-            // AWT is unavailable or the image could not be decoded: return the original frame.
-            return png;
+            ok = true;
+            return target;
+        } finally {
+            if (!ok) {
+                target.close();
+            }
         }
     }
 
